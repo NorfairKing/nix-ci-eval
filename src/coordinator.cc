@@ -31,6 +31,7 @@
 #include "line_io.hh"
 #include "nix_eval.hh"
 #include "pure.hh"
+#include "trace.hh"
 #include "worker.hh"
 
 namespace nixcieval {
@@ -192,6 +193,7 @@ Worker forkWorker(const Args & args, const std::vector<int> & inheritedFds) {
     // Parent.
     close(toChild[0]);
     close(fromChild[1]);
+    trace("fork worker pid=%d", (int)pid);
     Worker worker;
     worker.pid = pid;
     worker.toChildFd = toChild[1];
@@ -264,6 +266,12 @@ int runCoordinator(const Args & args) {
     // hold Worker references across a fork, and growing a deque leaves those
     // references valid.
     std::deque<Worker> workers;
+
+    std::size_t restarts = 0;
+    std::size_t deaths = 0;
+    std::size_t edgeQueries = 0;
+    std::chrono::steady_clock::duration edgeTime{};
+    std::chrono::steady_clock::duration substrateTime{};
 
     // The parent-side pipe descriptors of every live worker, so a newly forked
     // child can close the ones that are not its own.
@@ -352,11 +360,20 @@ int runCoordinator(const Args & args) {
         std::string kind = message.at("t");
 
         if (kind == "ready") {
+            if (!worker.readySinceFork) {
+                auto loaded = std::chrono::steady_clock::now() - worker.forkedAt;
+                substrateTime += loaded;
+                trace("worker pid=%d ready after %.3fs", (int)worker.pid,
+                      std::chrono::duration<double>(loaded).count());
+            }
             worker.idle = true;
             worker.readySinceFork = true;
             return;
         }
         if (kind == "restart") {
+            trace("worker pid=%d hit the memory ceiling; re-forking",
+                  (int)worker.pid);
+            restarts++;
             worker.shutdown();
             worker = forkWorker(args, liveFdsExcept(&worker));
             return;
@@ -371,6 +388,13 @@ int runCoordinator(const Args & args) {
         // answers something actually dispatched, so a stray result cannot pass
         // an unset start time off as an enormous evaluation and stall the pool.
         auto now = std::chrono::steady_clock::now();
+        if (worker.currentJob) {
+            trace("%s %s took %.3fs on pid=%d", kind.c_str(),
+                  dumpLossy(json(worker.currentJob->path)).c_str(),
+                  std::chrono::duration<double>(now - worker.jobStartedAt)
+                      .count(),
+                  (int)worker.pid);
+        }
         if (kind == "job") {
             evaluatedDerivations++;
         }
@@ -447,6 +471,13 @@ int runCoordinator(const Args & args) {
     // in-flight attribute as an error, then either re-fork it or, if it keeps
     // crashing before ever becoming ready, abort the whole run.
     auto handleWorkerDeath = [&](Worker & worker, const std::string & reason) {
+        deaths++;
+        trace("worker pid=%d %s (held %s, attempts=%d)", (int)worker.pid,
+              reason.c_str(),
+              worker.currentJob
+                  ? dumpLossy(json(worker.currentJob->path)).c_str()
+                  : "nothing",
+              worker.currentJob ? worker.currentJob->attempts : -1);
         if (worker.currentJob) {
             if (shouldRetryAfterWorkerDeath(worker.currentJob->attempts)) {
                 auto retry = std::move(*worker.currentJob);
@@ -523,6 +554,14 @@ int runCoordinator(const Args & args) {
         if (!wantEdges) {
             return;
         }
+        auto stepStartedAt = std::chrono::steady_clock::now();
+        struct Timed {
+            std::chrono::steady_clock::time_point startedAt;
+            std::chrono::steady_clock::duration & total;
+            ~Timed() {
+                total += std::chrono::steady_clock::now() - startedAt;
+            }
+        } timed{stepStartedAt, edgeTime};
         for (int i = 0; i < budget; i++) {
             auto query = edgeDiscovery.nextQuery();
             if (!query) {
@@ -542,6 +581,7 @@ int runCoordinator(const Args & args) {
                     return;
                 }
             }
+            edgeQueries++;
             std::vector<std::string> references;
             try {
                 auto info =
@@ -662,9 +702,22 @@ int runCoordinator(const Args & args) {
     // Whatever the interleaved passes did not get to. Most of the walk is
     // usually already done by here, since it ran in the time the coordinator
     // spent waiting on workers.
+    auto drainStartedAt = std::chrono::steady_clock::now();
     while (wantEdges && !edgeDiscovery.done()) {
         stepEdges(1024);
     }
+    trace("final edge drain took %.3fs",
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        drainStartedAt)
+              .count());
+    trace("summary: %.3fs total, %zu workers forked, %zu deaths, %zu memory "
+          "restarts, %.3fs summed worker startup, %zu edge queries in %.3fs",
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        runStartedAt)
+              .count(),
+          workers.size(), deaths, restarts,
+          std::chrono::duration<double>(substrateTime).count(), edgeQueries,
+          std::chrono::duration<double>(edgeTime).count());
 
     // Say that the stream is complete, as its last act.
     //

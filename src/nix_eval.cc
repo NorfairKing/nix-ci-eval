@@ -26,6 +26,7 @@
 #include <nix/util/terminal.hh>
 
 #include "pure.hh"
+#include "trace.hh"
 
 namespace nixcieval {
 
@@ -225,7 +226,12 @@ struct Evaluator::Impl {
         EvalOutcome outcome;
         outcome.kind = OutcomeKind::Job;
         outcome.drvPath = store->printStorePath(packageInfo->requireDrvPath());
+        auto cacheProbeStartedAt = std::chrono::steady_clock::now();
         outcome.isCached = queryIsCached(packageInfo->queryOutputs(true));
+        trace("cache probe for %s took %.3fs", outcome.drvPath.c_str(),
+              std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                            cacheProbeStartedAt)
+                  .count());
 
         return outcome;
     }

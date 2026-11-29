@@ -55,13 +55,19 @@ constexpr std::size_t kMaxAttrPathDepth = 12;
 // keeps pace with discovery.
 constexpr int kEdgeQueriesPerPass = 64;
 
-// An attribute waiting to be evaluated, with how many workers have already
-// died holding it. Carrying the count with the work is what lets a retry be
-// distinguished from a first attempt after the worker that had it is gone.
+// An attribute waiting to be evaluated, with how each worker that already died
+// holding it died. Carrying those with the work is what lets a retry be
+// distinguished from a first attempt after the worker that had it is gone, and
+// lets the error for an attribute that kept killing workers say how.
 struct PendingAttr {
     std::vector<std::string> path;
-    int attempts = 0;
+    std::vector<std::string> deathCauses;
 };
+
+// How long a worker whose output has closed is given to finish exiting before
+// it is killed. Its descriptors close as part of its exit, so it is normally
+// reapable at once; the bound is for a worker that closed them and went on.
+constexpr auto kExitGrace = std::chrono::seconds(1);
 
 // A forked evaluation worker process and the parent-side pipe endpoints. Owns
 // the process and the write descriptor; shutdown() (also run by the destructor)
@@ -130,6 +136,31 @@ struct Worker {
         }
     }
 };
+
+// Reap a worker whose output has closed and say how it ended, worded as
+// describeWorkerExit words it.
+std::string reapExitedWorker(Worker & worker) {
+    if (worker.pid <= 0) {
+        return "exited unexpectedly";
+    }
+    auto deadline = std::chrono::steady_clock::now() + kExitGrace;
+    while (true) {
+        int status = 0;
+        pid_t reaped = waitpid(worker.pid, &status, WNOHANG);
+        if (reaped == worker.pid) {
+            worker.pid = -1;
+            return describeWorkerExit(status);
+        }
+        if (reaped < 0 && errno != EINTR) {
+            return "exited unexpectedly";
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            // Leaves the pid for the caller to kill and reap.
+            return "closed its output without exiting";
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
 
 // Fork one worker process. The child runs the evaluation loop and never
 // returns; the parent keeps the pipe endpoints. 'inheritedFds' are the
@@ -432,7 +463,7 @@ int runCoordinator(const Args & args) {
                  message.at("children").get<std::vector<std::string>>()) {
                 auto childPath = base;
                 childPath.push_back(child);
-                todo.push_back(PendingAttr{std::move(childPath), 0});
+                todo.push_back(PendingAttr{std::move(childPath), {}});
             }
             return;
         }
@@ -464,9 +495,11 @@ int runCoordinator(const Args & args) {
     // crashing before ever becoming ready, abort the whole run.
     auto handleWorkerDeath = [&](Worker & worker, const std::string & reason) {
         if (worker.currentJob) {
-            if (shouldRetryAfterWorkerDeath(worker.currentJob->attempts)) {
+            int attemptsSoFar =
+                static_cast<int>(worker.currentJob->deathCauses.size());
+            worker.currentJob->deathCauses.push_back(reason);
+            if (shouldRetryAfterWorkerDeath(attemptsSoFar)) {
                 auto retry = std::move(*worker.currentJob);
-                retry.attempts++;
                 // To the front: whatever killed the worker is more likely to
                 // be reproduced while the run still looks the way it did, and
                 // finding out sooner keeps a doomed attribute from being
@@ -475,8 +508,8 @@ int runCoordinator(const Args & args) {
             } else {
                 json err;
                 err["attrPath"] = worker.currentJob->path;
-                err["error"] = "evaluation worker " + reason +
-                               " while evaluating this attribute, twice";
+                err["error"] =
+                    workerDeathsError(worker.currentJob->deathCauses);
                 emit("error", std::move(err));
             }
             worker.currentJob.reset();
@@ -489,7 +522,9 @@ int runCoordinator(const Args & args) {
         if (failures >= kMaxStartupFailures) {
             fatal = true;
             fatalMessage =
-                "an evaluation worker repeatedly crashed during startup";
+                "an evaluation worker repeatedly crashed during startup; the "
+                "last one " +
+                reason;
             return;
         }
 
@@ -628,7 +663,7 @@ int runCoordinator(const Args & args) {
                     break;
                 }
                 if (line.empty()) {
-                    handleWorkerDeath(*worker, "exited unexpectedly");
+                    handleWorkerDeath(*worker, reapExitedWorker(*worker));
                     break;
                 }
                 try {

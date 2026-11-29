@@ -243,4 +243,16 @@ std::string truncateForLine(const std::string & message, std::size_t maxBytes);
 // that really does kill workers from doing it forever.
 bool shouldRetryAfterWorkerDeath(int attemptsSoFar);
 
+// How a worker process ended, from the status waitpid gave for it, worded to
+// follow "evaluation worker".
+//
+// SIGKILL is singled out because it is what the kernel's out-of-memory killer
+// sends, which is by far the most common way a worker dies, and which nothing
+// else in the worker's own output would ever reveal.
+std::string describeWorkerExit(int waitStatus);
+
+// The error for an attribute that has killed every worker it was given, from
+// how each of them died in turn, each worded as describeWorkerExit words it.
+std::string workerDeathsError(const std::vector<std::string> & causes);
+
 } // namespace nixcieval

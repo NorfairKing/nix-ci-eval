@@ -1,11 +1,15 @@
 // Minimal dependency-free unit tests for the pure helpers. Exits non-zero on
 // the first failed assertion so `meson test` reports it.
 
+#include <csignal>
 #include <cstdio>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "args.hh"
 #include "pure.hh"
@@ -287,6 +291,43 @@ int main() {
                    false);
         expectBool("further deaths are not", shouldRetryAfterWorkerDeath(9),
                    false);
+    }
+
+    {
+        // Real wait statuses, from real children, rather than hand-assembled
+        // bit patterns that only restate the macros being tested.
+        auto statusOfChildThat = [](auto && body) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                body();
+                _exit(0);
+            }
+            int status = 0;
+            waitpid(pid, &status, 0);
+            return status;
+        };
+        expectEq("a worker that exits says with what status",
+                 describeWorkerExit(statusOfChildThat([] { _exit(3); })),
+                 "exited with status 3");
+        expectEq("a SIGKILLed worker names the likely culprit",
+                 describeWorkerExit(statusOfChildThat([] { raise(SIGKILL); })),
+                 "was killed by SIGKILL (as the out-of-memory killer does)");
+        expectEq("a crashed worker names its signal",
+                 describeWorkerExit(statusOfChildThat([] { raise(SIGSEGV); })),
+                 "was killed by SIGSEGV");
+
+        expectEq(
+            "deaths of one kind are counted",
+            workerDeathsError({"exited with status 3", "exited with status 3",
+                               "exited with status 3"}),
+            "evaluation worker exited with status 3 while evaluating "
+            "this attribute, 3 times");
+        expectEq("deaths of different kinds are each reported",
+                 workerDeathsError(
+                     {"was killed by SIGSEGV", "exited with status 3"}),
+                 "evaluation worker died 2 times while evaluating this "
+                 "attribute: it was killed by SIGSEGV, then exited with "
+                 "status 3");
     }
 
     {

@@ -1,7 +1,12 @@
 #include "pure.hh"
 
+#include <algorithm>
+#include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <set>
+
+#include <sys/wait.h>
 
 namespace nixcieval {
 
@@ -269,12 +274,50 @@ std::size_t residentMiBFromStatm(const std::string & statm,
 }
 
 bool shouldRetryAfterWorkerDeath(int attemptsSoFar) {
-    // Two deaths is enough to tell the two cases apart: an attribute that
-    // kills whatever evaluates it will have done so twice, while a worker lost
-    // to something ambient is very unlikely to be lost twice in a row on the
-    // same attribute.
+    // Two retries are enough to tell the two cases apart: an attribute that
+    // kills whatever evaluates it will have done so three times, while a
+    // worker lost to something ambient is very unlikely to be lost three times
+    // in a row on the same attribute.
     constexpr int maxAttempts = 2;
     return attemptsSoFar < maxAttempts;
+}
+
+std::string describeWorkerExit(int waitStatus) {
+    if (WIFEXITED(waitStatus)) {
+        return "exited with status " + std::to_string(WEXITSTATUS(waitStatus));
+    }
+    if (WIFSIGNALED(waitStatus)) {
+        int signal = WTERMSIG(waitStatus);
+        const char * abbreviation = sigabbrev_np(signal);
+        std::string name = abbreviation ? std::string("SIG") + abbreviation
+                                        : "signal " + std::to_string(signal);
+        std::string description = "was killed by " + name;
+        if (signal == SIGKILL) {
+            description += " (as the out-of-memory killer does)";
+        }
+        return description;
+    }
+    return "ended with wait status " + std::to_string(waitStatus);
+}
+
+std::string workerDeathsError(const std::vector<std::string> & causes) {
+    std::string count = std::to_string(causes.size()) + " times";
+    bool allAlike = std::all_of(
+        causes.begin(), causes.end(),
+        [&](const std::string & cause) { return cause == causes.front(); });
+    if (allAlike && !causes.empty()) {
+        return "evaluation worker " + causes.front() +
+               " while evaluating this attribute, " + count;
+    }
+    std::string message = "evaluation worker died " + count +
+                          " while evaluating this attribute: it ";
+    for (std::size_t i = 0; i < causes.size(); i++) {
+        if (i > 0) {
+            message += ", then ";
+        }
+        message += causes[i];
+    }
+    return message;
 }
 
 std::string truncateForLine(const std::string & message, std::size_t maxBytes) {

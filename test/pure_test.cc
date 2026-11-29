@@ -331,6 +331,70 @@ int main() {
     }
 
     {
+        using MiB = std::optional<std::size_t>;
+
+        expectBool("MemAvailable is read in MiB",
+                   memAvailableMiB("MemTotal:       33554432 kB\n"
+                                   "MemFree:         1048576 kB\n"
+                                   "MemAvailable:    2097152 kB\n") ==
+                       MiB(2048),
+                   true);
+        expectBool("a meminfo without MemAvailable says nothing",
+                   memAvailableMiB("MemTotal: 33554432 kB\n") == std::nullopt,
+                   true);
+
+        expectBool(
+            "the cgroup v2 path is read",
+            cgroupV2Path("0::/nix.slice/nix-ci-staging.slice/"
+                         "nix-ci-staging-worker@1.service\n") ==
+                std::optional<std::string>("/nix.slice/nix-ci-staging.slice/"
+                                           "nix-ci-staging-worker@1.service"),
+            true);
+        expectBool("a cgroup v1 hierarchy is not read as v2",
+                   cgroupV2Path("12:memory:/user.slice\n") == std::nullopt,
+                   true);
+        expectBool("the ancestry runs from the cgroup up to the root",
+                   cgroupAncestry("/a.slice/b.slice/c.service") ==
+                       std::vector<std::string>{"/a.slice/b.slice/c.service",
+                                                "/a.slice/b.slice", "/a.slice",
+                                                "/"},
+                   true);
+        // In a private cgroup namespace, as a container on cgroup v2 gets by
+        // default, the process sits at the root of what it can see, and the
+        // container's limit is on that root.
+        expectBool("a namespace root is checked for a limit",
+                   cgroupAncestry("/") == std::vector<std::string>{"/"}, true);
+
+        // 8 GiB limit, 6 GiB charged of which 1 GiB is reclaimable cache.
+        expectBool("headroom counts inactive page cache as free",
+                   cgroupHeadroomMiB("8589934592\n", "6442450944\n",
+                                     "anon 5368709120\n"
+                                     "file 1073741824\n"
+                                     "inactive_file 1073741824\n") == MiB(3072),
+                   true);
+        expectBool("an unlimited cgroup has no headroom to speak of",
+                   cgroupHeadroomMiB("max\n", "6442450944\n",
+                                     "inactive_file 0\n") == std::nullopt,
+                   true);
+        expectBool("a cgroup over its limit has no headroom",
+                   cgroupHeadroomMiB("1073741824\n", "2147483648\n",
+                                     "inactive_file 0\n") == MiB(0),
+                   true);
+
+        // A worker is forked small and grows to its ceiling as it evaluates,
+        // so memory that looks free while it is young is already spoken for.
+        expectEq(
+            "growing workers' remaining growth is not headroom",
+            std::to_string(unclaimedHeadroomMiB(16384, 4096, {1000, 3000})),
+            std::to_string(16384 - 3096 - 1096));
+        expectEq("a worker past its ceiling claims nothing more",
+                 std::to_string(unclaimedHeadroomMiB(16384, 4096, {5000})),
+                 "16384");
+        expectEq("claims beyond the headroom leave none",
+                 std::to_string(unclaimedHeadroomMiB(4096, 4096, {0, 0})), "0");
+    }
+
+    {
         expectEq("a short message is left alone", truncateForLine("hello", 64),
                  "hello");
         expectEq("a message exactly at the limit is left alone",
@@ -433,6 +497,60 @@ int main() {
             sizing.rampInterval = 1s;
             return sizing;
         };
+
+        // On NixCI staging, three evaluations shared one 32 GiB cgroup and
+        // each grew its pool to the CPU count, until the out-of-memory killer
+        // started taking their workers.
+        expectBool("a pool without memory for another worker does not grow",
+                   shouldSpawnWorker([&] {
+                       auto sizing = busyBacklog();
+                       sizing.workerMemoryMiB = 4096;
+                       sizing.memoryHeadroomMiB = 4095;
+                       return sizing;
+                   }()),
+                   false);
+        expectBool("a pool waiting on memory is not waiting on the clock",
+                   spawnPendingOnRamp([&] {
+                       auto sizing = busyBacklog();
+                       sizing.workerMemoryMiB = 4096;
+                       sizing.memoryHeadroomMiB = 0;
+                       return sizing;
+                   }()),
+                   false);
+        // Measuring reads a file per cgroup and per worker, and a pool that
+        // is short of memory would otherwise measure on every pass.
+        expectBool("memory just measured is not measured again",
+                   shouldRemeasureMemory(0ms), false);
+        expectBool("memory measured a moment ago is not measured again",
+                   shouldRemeasureMemory(249ms), false);
+        expectBool("memory measured a while ago is measured again",
+                   shouldRemeasureMemory(250ms), true);
+        expectBool("a pool with memory for another worker grows",
+                   shouldSpawnWorker([&] {
+                       auto sizing = busyBacklog();
+                       sizing.workerMemoryMiB = 4096;
+                       sizing.memoryHeadroomMiB = 4096;
+                       return sizing;
+                   }()),
+                   true);
+        expectBool("unknown headroom does not hold the pool back",
+                   shouldSpawnWorker([&] {
+                       auto sizing = busyBacklog();
+                       sizing.workerMemoryMiB = 4096;
+                       sizing.memoryHeadroomMiB = std::nullopt;
+                       return sizing;
+                   }()),
+                   true);
+        expectBool("the first worker is forked whatever the headroom",
+                   shouldSpawnWorker([] {
+                       PoolSizing sizing;
+                       sizing.poolSize = 0;
+                       sizing.maxWorkers = 8;
+                       sizing.workerMemoryMiB = 4096;
+                       sizing.memoryHeadroomMiB = 0;
+                       return sizing;
+                   }()),
+                   true);
 
         expectBool("first worker is forked without waiting",
                    shouldSpawnWorker([] {

@@ -82,6 +82,18 @@ struct PoolSizing {
     std::chrono::steady_clock::duration elapsed{};
     // What one more worker is estimated to cost, from WorkerCostModel.
     std::chrono::steady_clock::duration rampInterval{};
+    // How much memory one more worker is expected to need: its ceiling from
+    // --max-memory-size, or the largest a worker has been seen to get if that
+    // is more, because the ceiling is only checked between attributes.
+    std::size_t workerMemoryMiB = 0;
+    // How much memory is left before this process's tightest limit, or
+    // nothing if that could not be told.
+    //
+    // Measured afresh rather than derived from the pool, because the memory a
+    // pool may use is shared with whatever else runs beside it: on a CI
+    // worker that is other evaluations and builds, each of which also sizes
+    // itself to the whole machine.
+    std::optional<std::size_t> memoryHeadroomMiB;
 };
 
 // Whether the pool has a reason to grow and is held back only by the passage
@@ -97,6 +109,12 @@ std::chrono::steady_clock::duration
 timeUntilSpawnAllowed(const PoolSizing & sizing);
 
 // Whether to fork one more evaluation worker.
+//
+// Never while the memory left could not hold another worker at its ceiling:
+// a worker past the memory there is gets one of the pool's workers, or a
+// neighbour's, killed by the out-of-memory killer, which costs far more than
+// the worker could have saved. The first worker is the exception, because
+// without it the run cannot make progress at all.
 //
 // The pool grows only while attributes are waiting that no existing worker can
 // take, and only while the run has already lasted longer than the workers so
@@ -225,6 +243,52 @@ class EdgeDiscovery {
 // every worker constantly.
 std::size_t residentMiBFromStatm(const std::string & statm,
                                  std::size_t pageSizeBytes);
+
+// MemAvailable from the contents of /proc/meminfo, in MiB: the kernel's
+// estimate of what can be allocated without swapping, page cache included.
+// Nothing if the contents do not carry it.
+std::optional<std::size_t> memAvailableMiB(const std::string & meminfo);
+
+// This process's cgroup v2 path, from the contents of /proc/self/cgroup.
+// Nothing if it is not in a cgroup v2 hierarchy.
+std::optional<std::string> cgroupV2Path(const std::string & procSelfCgroup);
+
+// A cgroup and each of its ancestors, deepest first, up to and including the
+// root. A limit anywhere in that chain binds. The host's real root has no
+// limit to read, but the root of a cgroup namespace, which is all a container
+// sees, carries the container's.
+std::vector<std::string> cgroupAncestry(const std::string & path);
+
+// How much a cgroup can still be charged before its out-of-memory killer
+// runs, in MiB, from the contents of its memory.max, memory.current and
+// memory.stat. Nothing if it has no limit, or the contents are not as
+// expected.
+//
+// Inactive page cache counts as free, as it does for kubelet's working set:
+// the kernel reclaims it before it kills anything, and on a CI worker the
+// cgroup's charge is mostly the cache of what has been built, so counting it
+// would make a cgroup look full long after its processes have finished.
+std::optional<std::size_t> cgroupHeadroomMiB(const std::string & memoryMax,
+                                             const std::string & memoryCurrent,
+                                             const std::string & memoryStat);
+
+// The headroom left once each worker in the pool has been allowed to grow to
+// what a worker is expected to need, from the measured headroom, that need,
+// and each worker's resident size, all in MiB.
+//
+// A worker is forked small and grows as it forces the flake's evaluation
+// substrate, so memory that is free while the pool is young is already
+// spoken for. Without counting that, every fork in a growing pool sees room
+// for one more, and the pool outgrows its memory all at once a little later.
+std::size_t unclaimedHeadroomMiB(std::size_t headroomMiB,
+                                 std::size_t workerMemoryMiB,
+                                 const std::vector<std::size_t> & residentMiBs);
+
+// Whether memory measured this long ago is worth measuring again before
+// deciding to grow the pool. A pool that is short of memory would otherwise
+// measure it on every pass of the loop, a file per cgroup and per worker
+// each time, while what frees memory happens on a far slower scale.
+bool shouldRemeasureMemory(std::chrono::steady_clock::duration sinceMeasured);
 
 // Shorten a message that is about to be put on a line, so that a flake cannot
 // make one arbitrarily large. A message longer than 'maxBytes' is cut and

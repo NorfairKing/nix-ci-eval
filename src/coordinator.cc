@@ -9,12 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <poll.h>
 #include <pthread.h>
 #include <set>
+#include <sstream>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -254,6 +256,59 @@ void emit(const char * type, json && line) {
     }
 }
 
+std::optional<std::string> readSmallFile(const std::string & path) {
+    std::ifstream file(path);
+    if (!file) {
+        return std::nullopt;
+    }
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    return contents.str();
+}
+
+// How much memory is left before the tightest of this process's limits: the
+// machine's, and each one up its cgroup ancestry. Nothing if none of them can
+// be read.
+//
+// Inside a cgroup namespace only the cgroups below its root are visible, so a
+// limit above them is missed; the machine's MemAvailable still bounds it.
+std::optional<std::size_t> readMemoryHeadroomMiB() {
+    std::optional<std::size_t> tightest;
+    auto consider = [&](std::optional<std::size_t> headroom) {
+        if (headroom && (!tightest || *headroom < *tightest)) {
+            tightest = headroom;
+        }
+    };
+    if (auto meminfo = readSmallFile("/proc/meminfo")) {
+        consider(memAvailableMiB(*meminfo));
+    }
+    auto procSelfCgroup = readSmallFile("/proc/self/cgroup");
+    auto path = procSelfCgroup ? cgroupV2Path(*procSelfCgroup) : std::nullopt;
+    if (path) {
+        for (const auto & cgroup : cgroupAncestry(*path)) {
+            std::string dir = "/sys/fs/cgroup" + cgroup;
+            auto max = readSmallFile(dir + "/memory.max");
+            auto current = readSmallFile(dir + "/memory.current");
+            auto stat = readSmallFile(dir + "/memory.stat");
+            if (max && current && stat) {
+                consider(cgroupHeadroomMiB(*max, *current, *stat));
+            }
+        }
+    }
+    return tightest;
+}
+
+// A process's resident size in MiB, or 0 if it cannot be read, which makes
+// the process claim its full ceiling rather than none of it.
+std::size_t residentMiBOf(pid_t pid) {
+    auto statm = readSmallFile("/proc/" + std::to_string(pid) + "/statm");
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (!statm || pageSize <= 0) {
+        return 0;
+    }
+    return residentMiBFromStatm(*statm, static_cast<std::size_t>(pageSize));
+}
+
 // The ceiling on the worker pool. How many of these are actually forked is
 // decided during the run by shouldSpawnWorker.
 std::size_t maxWorkerCount(const Args & args) {
@@ -322,6 +377,16 @@ int runCoordinator(const Args & args) {
     std::size_t evaluatedDerivations = 0;
     auto runStartedAt = std::chrono::steady_clock::now();
 
+    // The largest a worker has been seen to get in this run. A worker checks
+    // its ceiling only between attributes, so one attribute can take it well
+    // past it, and how far is a property of the flake.
+    std::size_t largestWorkerMiB = 0;
+    // The headroom that last held the pool back, until the pool next grows,
+    // so that the wait for memory is not mistaken for a wait on the clock.
+    std::optional<std::size_t> blockingHeadroomMiB;
+    // When the headroom that is holding the pool back was measured.
+    std::chrono::steady_clock::time_point blockedSince;
+
     // The pool state as the sizing policy sees it right now.
     auto poolSizing = [&]() {
         PoolSizing sizing;
@@ -334,13 +399,50 @@ int runCoordinator(const Args & args) {
         sizing.maxWorkers = maxWorkers;
         sizing.elapsed = std::chrono::steady_clock::now() - runStartedAt;
         sizing.rampInterval = costModel.rampInterval();
+        sizing.workerMemoryMiB = std::max(args.maxMemoryMiB, largestWorkerMiB);
+        sizing.memoryHeadroomMiB = blockingHeadroomMiB;
         return sizing;
     };
 
+    // Measure the memory left for one more worker. Kept out of poolSizing
+    // because it reads a file per cgroup and per worker, and is only needed at
+    // the moment the pool would otherwise grow, rather than on every pass.
+    auto measureMemory = [&](PoolSizing & sizing) {
+        std::vector<std::size_t> residentMiBs;
+        for (const auto & worker : workers) {
+            if (worker.pid > 0) {
+                residentMiBs.push_back(residentMiBOf(worker.pid));
+                largestWorkerMiB =
+                    std::max(largestWorkerMiB, residentMiBs.back());
+            }
+        }
+        sizing.workerMemoryMiB = std::max(args.maxMemoryMiB, largestWorkerMiB);
+        sizing.memoryHeadroomMiB = std::nullopt;
+        if (auto headroom = readMemoryHeadroomMiB()) {
+            sizing.memoryHeadroomMiB = unclaimedHeadroomMiB(
+                *headroom, sizing.workerMemoryMiB, residentMiBs);
+        }
+    };
+
     auto growPool = [&]() {
-        if (!shouldSpawnWorker(poolSizing())) {
+        auto sizing = poolSizing();
+        // Everything but memory first, with whatever headroom held the pool
+        // back last time left out, so that only a fresh measurement decides.
+        sizing.memoryHeadroomMiB = std::nullopt;
+        if (!shouldSpawnWorker(sizing)) {
             return;
         }
+        auto now = std::chrono::steady_clock::now();
+        if (blockingHeadroomMiB && !shouldRemeasureMemory(now - blockedSince)) {
+            return;
+        }
+        measureMemory(sizing);
+        if (!shouldSpawnWorker(sizing)) {
+            blockingHeadroomMiB = sizing.memoryHeadroomMiB;
+            blockedSince = now;
+            return;
+        }
+        blockingHeadroomMiB = std::nullopt;
         workers.push_back(forkWorker(args, liveFdsExcept(nullptr)));
     };
 

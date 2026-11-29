@@ -1,10 +1,13 @@
 #include "pure.hh"
 
 #include <algorithm>
+#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <set>
+#include <string_view>
+#include <system_error>
 
 #include <sys/wait.h>
 
@@ -50,6 +53,14 @@ bool withinEvidenceBound(const PoolSizing & sizing) {
     return sizing.poolSize <= sizing.evaluatedDerivations;
 }
 
+// Whether the memory left could hold one more worker at its ceiling. Unknown
+// headroom does not hold the pool back, so that a machine whose limits cannot
+// be read behaves as it did before they were.
+bool withinMemoryHeadroom(const PoolSizing & sizing) {
+    return !sizing.memoryHeadroomMiB ||
+           *sizing.memoryHeadroomMiB >= sizing.workerMemoryMiB;
+}
+
 } // namespace
 
 bool spawnPendingOnRamp(const PoolSizing & sizing) {
@@ -57,7 +68,11 @@ bool spawnPendingOnRamp(const PoolSizing & sizing) {
            sizing.queued > 0 && sizing.idleWorkers == 0 &&
            // Waiting on the evidence bound is not waiting on the clock: only
            // another result can lift it, and that arrives as worker output.
-           withinEvidenceBound(sizing);
+           withinEvidenceBound(sizing) &&
+           // Nor is waiting on memory: it is freed by workers finishing or
+           // being recycled, and by neighbours, none of which the clock
+           // predicts, so it is looked at again as the loop comes around.
+           withinMemoryHeadroom(sizing);
 }
 
 std::chrono::steady_clock::duration
@@ -326,6 +341,124 @@ std::string truncateForLine(const std::string & message, std::size_t maxBytes) {
     }
     static const std::string marker = "… (truncated)";
     return message.substr(0, maxBytes) + marker;
+}
+
+namespace {
+
+// The unsigned decimal at the start of 'text', after any spaces. Nothing if
+// there are no digits there, or the number does not fit.
+std::optional<std::uint64_t> leadingNumber(std::string_view text) {
+    std::size_t start = text.find_first_not_of(" \t");
+    if (start == std::string_view::npos) {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    auto [end, error] =
+        std::from_chars(text.data() + start, text.data() + text.size(), value);
+    if (error != std::errc{} || end == text.data() + start) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+// The value of the line that starts with 'key' in a file of "key value"
+// lines, such as /proc/meminfo or a cgroup's memory.stat.
+std::optional<std::uint64_t> keyedNumber(std::string_view contents,
+                                         std::string_view key) {
+    std::size_t lineStart = 0;
+    while (lineStart < contents.size()) {
+        std::size_t lineEnd = contents.find('\n', lineStart);
+        if (lineEnd == std::string_view::npos) {
+            lineEnd = contents.size();
+        }
+        std::string_view line = contents.substr(lineStart, lineEnd - lineStart);
+        if (line.starts_with(key)) {
+            return leadingNumber(line.substr(key.size()));
+        }
+        lineStart = lineEnd + 1;
+    }
+    return std::nullopt;
+}
+
+constexpr std::uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+
+} // namespace
+
+std::optional<std::size_t> memAvailableMiB(const std::string & meminfo) {
+    auto kibibytes = keyedNumber(meminfo, "MemAvailable:");
+    if (!kibibytes) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(*kibibytes / 1024);
+}
+
+std::optional<std::string> cgroupV2Path(const std::string & procSelfCgroup) {
+    // The unified hierarchy is the one with hierarchy ID 0 and no
+    // controllers: "0::<path>".
+    static const std::string prefix = "0::";
+    std::string_view contents = procSelfCgroup;
+    std::size_t lineStart = 0;
+    while (lineStart < contents.size()) {
+        std::size_t lineEnd = contents.find('\n', lineStart);
+        if (lineEnd == std::string_view::npos) {
+            lineEnd = contents.size();
+        }
+        std::string_view line = contents.substr(lineStart, lineEnd - lineStart);
+        if (line.starts_with(prefix)) {
+            return std::string(line.substr(prefix.size()));
+        }
+        lineStart = lineEnd + 1;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> cgroupAncestry(const std::string & path) {
+    std::vector<std::string> ancestry;
+    std::string current = path;
+    while (!current.empty() && current != "/") {
+        ancestry.push_back(current);
+        std::size_t slash = current.find_last_of('/');
+        if (slash == std::string::npos) {
+            return ancestry;
+        }
+        current = current.substr(0, slash);
+    }
+    ancestry.push_back("/");
+    return ancestry;
+}
+
+std::optional<std::size_t> cgroupHeadroomMiB(const std::string & memoryMax,
+                                             const std::string & memoryCurrent,
+                                             const std::string & memoryStat) {
+    auto limit = leadingNumber(memoryMax);
+    auto charged = leadingNumber(memoryCurrent);
+    if (!limit || !charged) {
+        return std::nullopt;
+    }
+    std::uint64_t reclaimable =
+        keyedNumber(memoryStat, "inactive_file ").value_or(0);
+    std::uint64_t workingSet =
+        *charged > reclaimable ? *charged - reclaimable : 0;
+    if (workingSet >= *limit) {
+        return 0;
+    }
+    return static_cast<std::size_t>((*limit - workingSet) / kBytesPerMiB);
+}
+
+std::size_t
+unclaimedHeadroomMiB(std::size_t headroomMiB, std::size_t workerMemoryMiB,
+                     const std::vector<std::size_t> & residentMiBs) {
+    std::size_t claimed = 0;
+    for (std::size_t resident : residentMiBs) {
+        if (resident < workerMemoryMiB) {
+            claimed += workerMemoryMiB - resident;
+        }
+    }
+    return claimed >= headroomMiB ? 0 : headroomMiB - claimed;
+}
+
+bool shouldRemeasureMemory(std::chrono::steady_clock::duration sinceMeasured) {
+    return sinceMeasured >= std::chrono::milliseconds(250);
 }
 
 } // namespace nixcieval

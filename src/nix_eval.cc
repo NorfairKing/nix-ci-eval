@@ -309,7 +309,7 @@ void initNixRuntime(const Args & args) {
     // discovery from regressing against what a caller could evaluate by hand.
     // Raised here in the coordinator, before any worker is forked, so every
     // worker inherits the larger limit.
-    nix::setStackSize(64 * 1024 * 1024);
+    nix::ensureStackSizeAtLeast(64 * 1024 * 1024);
 
     nix::initNix();
     nix::initGC();

@@ -14,11 +14,10 @@ project(
   ],
 )
 
-# The Nix C++ API is not stable across releases, and the split headers this
-# uses (nix/expr, nix/store, nix/util) only exist from 2.28. Saying so turns
-# "too old" into one clear pkg-config error rather than a wall of missing
-# includes.
-nix_version = '>=2.28'
+# The Nix C++ API is not stable across releases, and ensureStackSizeAtLeast,
+# which this uses, only exists from 2.35. Saying so turns "too old" into one
+# clear pkg-config error rather than a wall of missing declarations.
+nix_version = '>=2.35'
 
 nix_deps = [
   dependency('nix-expr', version : nix_version),

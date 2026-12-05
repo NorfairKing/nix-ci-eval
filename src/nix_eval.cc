@@ -24,7 +24,11 @@
 #include <nix/store/store-open.hh>
 #include <nix/util/configuration.hh>
 #include <nix/util/current-process.hh>
+#ifdef __linux__
+#include <nix/util/linux-namespaces.hh>
+#endif
 #include <nix/util/terminal.hh>
+#include <nix/util/users.hh>
 
 #include "pure.hh"
 
@@ -313,6 +317,18 @@ void initNixRuntime(const Args & args) {
 
     nix::initNix();
     nix::initGC();
+
+#ifdef __linux__
+    // Opening the local store as root remounts a read-only /nix/store
+    // writable, and Nix refuses to do that outside a private mount namespace
+    // because the remount would otherwise leak into the host's mount table.
+    // The `nix` CLI enters one at startup for this reason, so do the same.
+    // Entered here in the coordinator, before any store is opened or any
+    // worker is forked, so every worker inherits the namespace.
+    if (nix::isRootUser()) {
+        nix::tryEnterPrivateMountNamespace();
+    }
+#endif
 
     // This tool always evaluates flakes, so enable the features it needs
     // regardless of the ambient Nix configuration (a worker's managed

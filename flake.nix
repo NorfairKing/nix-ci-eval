@@ -96,6 +96,11 @@
                 bash ${./test/stackdepth}/run.sh
                 touch $out
               '';
+
+          nix-ci-eval-root-store-test = import ./test/rootstore/test.nix {
+            inherit pkgs;
+            inherit (self.packages.${sys}) nix-ci-eval;
+          };
         });
 
       devShells.${devSystem}.default =

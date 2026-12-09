@@ -69,23 +69,13 @@ std::string nixStringLiteral(const std::string & value) {
 // every consumer reconstruct a path this already knows.
 std::string selectExpr(const std::string & system) {
     std::string sys = nixStringLiteral(system);
-    return "flake: {"
-           "  packages." +
-           sys + " = flake.packages." + sys +
-           " or {};"
-           "  checks." +
-           sys + " = flake.checks." + sys +
-           " or {};"
-           "  devShells." +
-           sys + " = flake.devShells." + sys +
-           " or {};"
-           "  formatter." +
-           sys + " = flake.formatter." + sys +
-           " or {};"
-           "  devShell." +
-           sys + " = flake.devShell." + sys +
-           " or {};"
-           "}";
+    std::string expr = "flake: {";
+    for (const auto & type : flakeOutputTypes()) {
+        expr += " " + type + "." + sys + " = flake." + type + "." + sys +
+                " or {};";
+    }
+    expr += " }";
+    return expr;
 }
 
 // Lock the flake to evaluate, the same way for every caller.
@@ -273,6 +263,12 @@ struct Evaluator::Impl {
             }
             EvalOutcome outcome;
             outcome.kind = OutcomeKind::Children;
+            if (attrPath.empty()) {
+                // The root is built from the output types, so its children
+                // are those, and in the order they are to be walked.
+                outcome.children = flakeOutputTypes();
+                return outcome;
+            }
             for (const auto & attr :
                  value->attrs()->lexicographicOrder(state->symbols)) {
                 outcome.children.emplace_back(state->symbols[attr->name]);

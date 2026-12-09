@@ -142,6 +142,28 @@ if [ "$(jq -r 'select(.type == "done")' < "$raw" | grep -c '^{')" != 1 ]; then
   exit 1
 fi
 
+# The golden is sorted, so it cannot see the order the output types are walked
+# in either.
+# With one worker, results come back in the order attributes are dispatched.
+# The walk is breadth-first, so only outputs at the same depth are compared.
+ordered_raw="$store/ordered.ndjson"
+env \
+  NIX_STORE_DIR="$store/store" \
+  NIX_STATE_DIR="$store/state" \
+  NIX_LOG_DIR="$store/log" \
+  NIX_DATA_DIR="$store/data" \
+  HOME="$store/home" \
+  "$bin" --flake "path:$here" --system x86_64-linux --workers 1 \
+    > "$ordered_raw"
+walked="$(jq -r '
+  select((.type == "job" or .type == "error") and (.attrPath | length) == 3)
+  | .attrPath[0]' < "$ordered_raw" | uniq | paste -sd ' ')"
+if [ "$walked" != "devShells packages checks" ]; then
+  echo "output types must be walked in the order NixCI creates runs in" >&2
+  echo "  got: $walked" >&2
+  exit 1
+fi
+
 # The command-line surface, which the golden above cannot see: asking for the
 # usage text is an answer on stdout, while a mistake is an error on stderr.
 # Getting these the wrong way round breaks `--help | less` and any caller

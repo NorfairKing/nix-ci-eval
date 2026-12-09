@@ -327,6 +327,12 @@ bool attrPathSelected(const AttrPath & path,
     return false;
 }
 
+const std::vector<std::string> & flakeOutputTypes() {
+    static const std::vector<std::string> types = {
+        "devShell", "devShells", "formatter", "packages", "checks"};
+    return types;
+}
+
 AttrPath parseAttrPath(std::string_view text) {
     auto invalid = [&](const std::string & problem) {
         return std::runtime_error("invalid attribute path " +

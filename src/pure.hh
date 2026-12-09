@@ -324,6 +324,14 @@ bool attrPathSelected(const AttrPath & path,
                       const std::optional<std::vector<AttrPath>> & only,
                       const std::vector<AttrPath> & exclude);
 
+// The flake output types that are discovered, in the order they are walked.
+//
+// This is the order NixCI creates runs in.
+// Checks come last because a check usually depends on a package, and rarely
+// the other way around, so walking packages first means a check's dependency
+// edges are known as soon as the check itself is reported.
+const std::vector<std::string> & flakeOutputTypes();
+
 // The attribute path a command-line argument names, written as Nix writes one:
 // components separated by dots, and a component that is not a plain name in
 // double quotes, with \", \\, \n, \r and \t escaped inside them.

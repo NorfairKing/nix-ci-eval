@@ -36,6 +36,7 @@ nix_deps = [
 core_lib = static_library(
   'nix-ci-eval-core',
   ['src/pure.cc', 'src/args.cc', 'src/line_io.cc'],
+  dependencies : dependency('nlohmann_json'),
 )
 
 # Everything that links the Nix evaluator.

@@ -53,6 +53,48 @@ env \
 
 actual="$(jq -r "$normalise" < "$raw" | LC_ALL=C sort)"
 
+# The same fixture through a config file that restricts the walk. Only what is
+# reported is compared, but what is left out is the point: the broken check
+# and the slow package are never evaluated, so neither an error nor the slow
+# job appears, and asking for an attribute the flake does not have is not an
+# error either.
+restricted_golden="$here/expected-restricted.txt"
+config="$store/config.json"
+cat > "$config" <<JSON
+{
+  "flake": "path:$here",
+  "system": "x86_64-linux",
+  "only-evaluate": [
+    ["packages", "x86_64-linux"],
+    ["devShells", "x86_64-linux", "default"],
+    ["checks", "x86_64-linux", "missing"]
+  ],
+  "do-not-evaluate": [["packages", "x86_64-linux", "slow"]]
+}
+JSON
+restricted_raw="$store/restricted.ndjson"
+env \
+  NIX_STORE_DIR="$store/store" \
+  NIX_STATE_DIR="$store/state" \
+  NIX_LOG_DIR="$store/log" \
+  NIX_DATA_DIR="$store/data" \
+  HOME="$store/home" \
+  "$bin" --config "$config" > "$restricted_raw"
+restricted="$(jq -r "$normalise" < "$restricted_raw" | grep -v '^input ' | LC_ALL=C sort)"
+if [ "${UPDATE_GOLDEN:-}" = 1 ]; then
+  printf '%s\n' "$restricted" > "$restricted_golden"
+  echo "updated $restricted_golden"
+elif ! diff -u "$restricted_golden" <(printf '%s\n' "$restricted"); then
+  echo "nix-ci-eval restricted output does not match the golden." >&2
+  echo "Re-run with UPDATE_GOLDEN=1 to accept the new output." >&2
+  exit 1
+fi
+
+if "$bin" --config "$config" --impure >/dev/null 2>&1; then
+  echo "a per-run flag combined with --config must be rejected" >&2
+  exit 1
+fi
+
 if [ "${UPDATE_GOLDEN:-}" = 1 ]; then
   printf '%s\n' "$actual" > "$golden"
   echo "updated $golden"

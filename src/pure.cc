@@ -297,6 +297,35 @@ bool shouldRetryAfterWorkerDeath(int attemptsSoFar) {
     return attemptsSoFar < maxAttempts;
 }
 
+namespace {
+
+// Whether 'prefix' is 'path' or an ancestor of it.
+bool isPrefixOf(const AttrPath & prefix, const AttrPath & path) {
+    return prefix.size() <= path.size() &&
+           std::equal(prefix.begin(), prefix.end(), path.begin());
+}
+
+} // namespace
+
+bool attrPathSelected(const AttrPath & path,
+                      const std::optional<std::vector<AttrPath>> & only,
+                      const std::vector<AttrPath> & exclude) {
+    for (const auto & excluded : exclude) {
+        if (isPrefixOf(excluded, path)) {
+            return false;
+        }
+    }
+    if (!only) {
+        return true;
+    }
+    for (const auto & wanted : *only) {
+        if (isPrefixOf(path, wanted) || isPrefixOf(wanted, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string describeWorkerExit(int waitStatus) {
     if (WIFEXITED(waitStatus)) {
         return "exited with status " + std::to_string(WEXITSTATUS(waitStatus));

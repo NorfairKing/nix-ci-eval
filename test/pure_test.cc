@@ -4,8 +4,10 @@
 #include <csignal>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <sys/wait.h>
@@ -771,6 +773,150 @@ int main() {
         expectBool("--system is required", rejects({"--flake", "."}), true);
         expectBool("an unknown flag is rejected",
                    rejects(withFlags({"--log-format", "internal-json"})), true);
+        expectBool("a per-run flag cannot be combined with --config",
+                   rejects({"--config", "/nonexistent", "--impure"}), true);
+        expectBool("--flake cannot be combined with --config",
+                   rejects({"--flake", ".", "--config", "/nonexistent"}),
+                   true);
+        expectBool("a missing config file is rejected",
+                   rejects({"--config", "/nonexistent"}), true);
+    }
+
+    {
+        // Whether a config is rejected, rather than what the message says.
+        auto configRejects = [](const std::string & contents) {
+            try {
+                parseConfigJson(contents);
+                return false;
+            } catch (const std::exception &) {
+                return true;
+            }
+        };
+        // Every per-run setting, so that a test compares them all at once.
+        auto settings = [](const Args & args) {
+            return std::tuple(args.flakeRef, args.system, args.dependencies,
+                              args.importFromDerivation, args.impure,
+                              args.shallow, args.onlyEvaluate,
+                              args.doNotEvaluate);
+        };
+        using Paths = std::vector<std::vector<std::string>>;
+
+        expectBool(
+            "a minimal config leaves every other setting at its default",
+            settings(parseConfigJson(
+                R"({"flake":"github:o/r","system":"x86_64-linux"})")) ==
+                std::tuple(std::string("github:o/r"),
+                           std::string("x86_64-linux"), true, true, false,
+                           true, std::optional<Paths>(), Paths()),
+            true);
+        expectBool(
+            "a config with every key set sets every setting",
+            settings(parseConfigJson(
+                R"({"dependencies":false,"do-not-evaluate":[["checks","x86_64-linux","slow"]],"flake":"github:o/r","import-from-derivation":false,"impure":true,"only-evaluate":[["packages","x86_64-linux","a.b"],["formatter","x86_64-linux"]],"shallow":false,"system":"aarch64-linux"})")) ==
+                std::tuple(
+                    std::string("github:o/r"), std::string("aarch64-linux"),
+                    false, false, true, false,
+                    std::optional<Paths>(
+                        Paths{{"packages", "x86_64-linux", "a.b"},
+                              {"formatter", "x86_64-linux"}}),
+                    Paths{{"checks", "x86_64-linux", "slow"}}),
+            true);
+        expectBool("a null only-evaluate means every output",
+                   parseConfigJson(
+                       R"({"flake":"f","system":"s","only-evaluate":null})")
+                           .onlyEvaluate == std::nullopt,
+                   true);
+        expectBool("an empty only-evaluate is kept apart from an absent one",
+                   parseConfigJson(
+                       R"({"flake":"f","system":"s","only-evaluate":[]})")
+                           .onlyEvaluate == std::optional<Paths>(Paths()),
+                   true);
+
+        expectBool("a config that is not JSON is rejected",
+                   configRejects("{"), true);
+        expectBool("a config that is not an object is rejected",
+                   configRejects("[]"), true);
+        expectBool("a config without a flake is rejected",
+                   configRejects(R"({"system":"x86_64-linux"})"), true);
+        expectBool("a config without a system is rejected",
+                   configRejects(R"({"flake":"."})"), true);
+        expectBool("an unknown key is rejected",
+                   configRejects(
+                       R"({"flake":".","system":"s","onlyEvaluate":[]})"),
+                   true);
+        expectBool("a boolean given as a string is rejected",
+                   configRejects(
+                       R"({"flake":".","system":"s","impure":"true"})"),
+                   true);
+        expectBool("an empty attribute path is rejected",
+                   configRejects(
+                       R"({"flake":".","system":"s","only-evaluate":[[]]})"),
+                   true);
+        expectBool(
+            "an attribute path given as a dotted string is rejected",
+            configRejects(
+                R"({"flake":".","system":"s","do-not-evaluate":["a.b"]})"),
+            true);
+        expectBool(
+            "a non-string path component is rejected",
+            configRejects(
+                R"({"flake":".","system":"s","only-evaluate":[["a",1]]})"),
+            true);
+    }
+
+    {
+        const std::optional<std::vector<AttrPath>> everything;
+        const std::optional<std::vector<AttrPath>> onlyFoo =
+            std::vector<AttrPath>{{"packages", "x86_64-linux", "foo"}};
+        const std::vector<AttrPath> none;
+        const std::vector<AttrPath> excludeBar = {
+            {"packages", "x86_64-linux", "bar"}};
+
+        expectBool("without restrictions everything is walked",
+                   attrPathSelected({"checks", "x86_64-linux", "a"}, everything,
+                                    none),
+                   true);
+        expectBool("the way to a wanted attribute is walked",
+                   attrPathSelected({"packages"}, onlyFoo, none), true);
+        expectBool("the system level on the way is walked",
+                   attrPathSelected({"packages", "x86_64-linux"}, onlyFoo,
+                                    none),
+                   true);
+        expectBool("a wanted attribute is walked",
+                   attrPathSelected({"packages", "x86_64-linux", "foo"},
+                                    onlyFoo, none),
+                   true);
+        expectBool("what is nested below a wanted attribute is walked",
+                   attrPathSelected({"packages", "x86_64-linux", "foo", "bar"},
+                                    onlyFoo, none),
+                   true);
+        expectBool("a sibling of a wanted attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "food"},
+                                    onlyFoo, none),
+                   false);
+        expectBool("another output type is not walked",
+                   attrPathSelected({"checks"}, onlyFoo, none), false);
+        expectBool("nothing is walked when nothing is wanted",
+                   attrPathSelected({"packages"}, std::vector<AttrPath>{},
+                                    none),
+                   false);
+        expectBool("an excluded attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "bar"},
+                                    everything, excludeBar),
+                   false);
+        expectBool("what is nested below an excluded attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "bar", "baz"},
+                                    everything, excludeBar),
+                   false);
+        expectBool("the way to an excluded attribute is still walked",
+                   attrPathSelected({"packages", "x86_64-linux"}, everything,
+                                    excludeBar),
+                   true);
+        expectBool("exclusion wins over a wanted attribute",
+                   attrPathSelected({"packages", "x86_64-linux", "foo"},
+                                    onlyFoo,
+                                    {{"packages", "x86_64-linux", "foo"}}),
+                   false);
     }
 
     if (failures > 0) {

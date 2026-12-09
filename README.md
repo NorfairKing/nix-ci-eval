@@ -110,3 +110,42 @@ $ nix run github:NorfairKing/nix-ci-eval -- --flake . --system x86_64-linux --no
 ```
 
 Run `nix run github:NorfairKing/nix-ci-eval -- --help` for all flags.
+
+## Config file
+
+A program calling this can give the settings of a run in a JSON file instead
+of flags:
+
+```console
+$ nix run github:NorfairKing/nix-ci-eval -- --config run.json
+```
+
+```json
+{
+  "flake": "github:NorfairKing/autodocodec",
+  "system": "x86_64-linux",
+  "dependencies": true,
+  "import-from-derivation": true,
+  "impure": false,
+  "shallow": true,
+  "only-evaluate": [["packages", "x86_64-linux", "autodocodec"]],
+  "do-not-evaluate": [["checks", "x86_64-linux", "slow"]]
+}
+```
+
+- `flake`: the flake reference to discover. Required.
+- `system`: the system to discover outputs for. Required.
+- `dependencies`, `import-from-derivation`, `impure`, `shallow`: the
+  settings `--no-dependencies`, `--no-import-from-derivation`, `--impure`
+  and `--no-shallow` change, with the same defaults.
+- `only-evaluate`: attribute paths to evaluate, each a list of components.
+  Only these, what lies nested below them, and the attribute sets on the way to
+  them are evaluated, so the rest of the flake costs nothing.
+  An attribute path the flake does not have is skipped silently.
+  Absent or `null` means every output.
+- `do-not-evaluate`: attribute paths never to evaluate, along with what lies
+  nested below them. Defaults to none.
+
+An unknown key is an error, and so is combining `--config` with a flag that
+sets one of these. `--workers` and `--max-memory-size` describe the machine
+rather than the run, so they remain flags.

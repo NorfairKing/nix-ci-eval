@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -771,6 +772,136 @@ int main() {
         expectBool("--system is required", rejects({"--flake", "."}), true);
         expectBool("an unknown flag is rejected",
                    rejects(withFlags({"--log-format", "internal-json"})), true);
+
+        using Paths = std::vector<AttrPath>;
+        expectBool("without --only-evaluate every output is evaluated",
+                   parse(required).onlyEvaluate == std::nullopt, true);
+        expectBool(
+            "each --only-evaluate adds a path",
+            parse(withFlags({"--only-evaluate", "packages.x86_64-linux.a",
+                             "--only-evaluate", "formatter.x86_64-linux"}))
+                    .onlyEvaluate ==
+                std::optional<Paths>(Paths{{"packages", "x86_64-linux", "a"},
+                                           {"formatter", "x86_64-linux"}}),
+            true);
+        expectBool("without --do-not-evaluate nothing is left out",
+                   parse(required).doNotEvaluate.empty(), true);
+        expectBool(
+            "each --do-not-evaluate adds a path",
+            parse(withFlags({"--do-not-evaluate", "checks.x86_64-linux.slow",
+                             "--do-not-evaluate",
+                             "packages.x86_64-linux.\"a.b\""}))
+                    .doNotEvaluate ==
+                Paths{{"checks", "x86_64-linux", "slow"},
+                      {"packages", "x86_64-linux", "a.b"}},
+            true);
+        expectBool("an invalid attribute path is rejected",
+                   rejects(withFlags({"--only-evaluate", "packages..a"})),
+                   true);
+        expectBool("--only-evaluate needs a value",
+                   rejects(withFlags({"--only-evaluate"})), true);
+    }
+
+    {
+        // Whether parsing this attribute path was rejected.
+        auto pathRejects = [](const std::string & text) {
+            try {
+                parseAttrPath(text);
+                return false;
+            } catch (const std::exception &) {
+                return true;
+            }
+        };
+
+        expectBool("plain components are split at dots",
+                   parseAttrPath("packages.x86_64-linux.hello") ==
+                       AttrPath{"packages", "x86_64-linux", "hello"},
+                   true);
+        expectBool("a single component is a path",
+                   parseAttrPath("packages") == AttrPath{"packages"}, true);
+        expectBool("a quoted component keeps its dots",
+                   parseAttrPath("packages.x86_64-linux.\"foo.bar\"") ==
+                       AttrPath{"packages", "x86_64-linux", "foo.bar"},
+                   true);
+        expectBool("a quoted component can be followed by more",
+                   parseAttrPath("\"a.b\".c") == AttrPath{"a.b", "c"}, true);
+        expectBool("escapes in a quoted component are decoded",
+                   parseAttrPath("\"q\\\"b\\\\n\\nr\\rt\\t\"") ==
+                       AttrPath{"q\"b\\n\nr\rt\t"},
+                   true);
+        expectBool("an empty quoted component is a name",
+                   parseAttrPath("a.\"\"") == AttrPath{"a", ""}, true);
+
+        expectBool("an empty path is rejected", pathRejects(""), true);
+        expectBool("an empty component is rejected", pathRejects("a..b"),
+                   true);
+        expectBool("a leading dot is rejected", pathRejects(".a"), true);
+        expectBool("a trailing dot is rejected", pathRejects("a."), true);
+        expectBool("an unclosed quote is rejected", pathRejects("a.\"b"),
+                   true);
+        expectBool("a quote inside a name is rejected", pathRejects("a\"b\""),
+                   true);
+        expectBool("text after a closing quote is rejected",
+                   pathRejects("\"a\"b"), true);
+        expectBool("an unknown escape is rejected", pathRejects("\"a\\x\""),
+                   true);
+        expectBool("a path ending inside an escape is rejected",
+                   pathRejects("\"a\\"), true);
+    }
+
+    {
+        const std::optional<std::vector<AttrPath>> everything;
+        const std::optional<std::vector<AttrPath>> onlyFoo =
+            std::vector<AttrPath>{{"packages", "x86_64-linux", "foo"}};
+        const std::vector<AttrPath> none;
+        const std::vector<AttrPath> excludeBar = {
+            {"packages", "x86_64-linux", "bar"}};
+
+        expectBool("without restrictions everything is walked",
+                   attrPathSelected({"checks", "x86_64-linux", "a"}, everything,
+                                    none),
+                   true);
+        expectBool("the way to a wanted attribute is walked",
+                   attrPathSelected({"packages"}, onlyFoo, none), true);
+        expectBool("the system level on the way is walked",
+                   attrPathSelected({"packages", "x86_64-linux"}, onlyFoo,
+                                    none),
+                   true);
+        expectBool("a wanted attribute is walked",
+                   attrPathSelected({"packages", "x86_64-linux", "foo"},
+                                    onlyFoo, none),
+                   true);
+        expectBool("what is nested below a wanted attribute is walked",
+                   attrPathSelected({"packages", "x86_64-linux", "foo", "bar"},
+                                    onlyFoo, none),
+                   true);
+        expectBool("a sibling of a wanted attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "food"},
+                                    onlyFoo, none),
+                   false);
+        expectBool("another output type is not walked",
+                   attrPathSelected({"checks"}, onlyFoo, none), false);
+        expectBool("nothing is walked when nothing is wanted",
+                   attrPathSelected({"packages"}, std::vector<AttrPath>{},
+                                    none),
+                   false);
+        expectBool("an excluded attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "bar"},
+                                    everything, excludeBar),
+                   false);
+        expectBool("what is nested below an excluded attribute is not walked",
+                   attrPathSelected({"packages", "x86_64-linux", "bar", "baz"},
+                                    everything, excludeBar),
+                   false);
+        expectBool("the way to an excluded attribute is still walked",
+                   attrPathSelected({"packages", "x86_64-linux"}, everything,
+                                    excludeBar),
+                   true);
+        expectBool("exclusion wins over a wanted attribute",
+                   attrPathSelected({"packages", "x86_64-linux", "foo"},
+                                    onlyFoo,
+                                    {{"packages", "x86_64-linux", "foo"}}),
+                   false);
     }
 
     if (failures > 0) {

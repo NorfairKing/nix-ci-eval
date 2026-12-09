@@ -565,6 +565,10 @@ int runCoordinator(const Args & args) {
                  message.at("children").get<std::vector<std::string>>()) {
                 auto childPath = base;
                 childPath.push_back(child);
+                if (!attrPathSelected(childPath, args.onlyEvaluate,
+                                      args.doNotEvaluate)) {
+                    continue;
+                }
                 todo.push_back(PendingAttr{std::move(childPath), {}});
             }
             return;

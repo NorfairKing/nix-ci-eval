@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -306,6 +307,31 @@ std::string truncateForLine(const std::string & message, std::size_t maxBytes);
 // "this worker died", which does not. The bound is what stops an attribute
 // that really does kill workers from doing it forever.
 bool shouldRetryAfterWorkerDeath(int attemptsSoFar);
+
+// Whether the walk should go into an attribute path, given the paths to
+// evaluate only (absent for every output) and the paths never to evaluate.
+//
+// With 'only', a path is walked when it leads to one of them or lies below
+// one: the walk has to pass through packages.<system> to reach
+// packages.<system>.foo, and foo may be a set whose outputs lie further down.
+// Nothing outside them is walked, which is what saves evaluating it.
+//
+// A path at or below one of 'exclude' is never walked, whatever 'only' says.
+//
+// Deciding this before an attribute is queued, rather than filtering what is
+// reported, is the point: a skipped attribute is never forced.
+bool attrPathSelected(const AttrPath & path,
+                      const std::optional<std::vector<AttrPath>> & only,
+                      const std::vector<AttrPath> & exclude);
+
+// The attribute path a command-line argument names, written as Nix writes one:
+// components separated by dots, and a component that is not a plain name in
+// double quotes, with \", \\, \n, \r and \t escaped inside them.
+// packages.x86_64-linux."foo.bar" is three components, the last "foo.bar".
+//
+// Throws std::runtime_error on anything else, rather than guessing at what a
+// stray quote or an empty component was meant to say.
+AttrPath parseAttrPath(std::string_view text);
 
 // How a worker process ended, from the status waitpid gave for it, worded to
 // follow "evaluation worker".

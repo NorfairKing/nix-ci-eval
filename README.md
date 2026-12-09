@@ -101,6 +101,28 @@ over crosses a network and there is little to win by cutting their history
 short. `github:` and `gitlab:` references are untouched too: they fetch a
 tarball of the one commit and never involved git to begin with.
 
+## Evaluating only some attributes
+
+A caller that will only build some of a flake's outputs can say so, so that
+the rest are never evaluated, nor their closures walked:
+
+```console
+$ nix run github:NorfairKing/nix-ci-eval -- --flake . --system x86_64-linux \
+    --only-evaluate packages.x86_64-linux.hello \
+    --do-not-evaluate checks.x86_64-linux.slow
+```
+
+- `--only-evaluate <attrpath>`: evaluate only this attribute path, what lies
+  nested below it, and the attribute sets on the way to it. Repeatable.
+  An attribute path the flake does not have is skipped silently.
+  Without it, every output is evaluated.
+- `--do-not-evaluate <attrpath>`: never evaluate this attribute path or what
+  lies nested below it, even if `--only-evaluate` asks for it. Repeatable.
+
+An attribute path is written the way Nix writes one: components separated by
+dots, and a component that is not a plain name in double quotes, as in
+`packages.x86_64-linux."foo.bar"`.
+
 More invocations:
 
 ```console

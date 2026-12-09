@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace nixcieval {
 
@@ -41,6 +42,13 @@ struct Args {
     // off with --no-shallow for a flake that reads self.revCount, which Nix
     // cannot supply without the history.
     bool shallow = true;
+    // Walk only these attribute paths, along with what lies on the way to them
+    // and what is nested below them. Absent means every output. A path the
+    // flake does not have is skipped rather than reported, so a caller can ask
+    // for an attribute without knowing whether this commit still has it.
+    std::optional<std::vector<std::vector<std::string>>> onlyEvaluate;
+    // Never walk these attribute paths or anything nested below them.
+    std::vector<std::vector<std::string>> doNotEvaluate;
 };
 
 // Parse argv into 'Args'. Throws std::runtime_error with a usage message on a

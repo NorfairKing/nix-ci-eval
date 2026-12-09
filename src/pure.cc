@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 
@@ -295,6 +296,94 @@ bool shouldRetryAfterWorkerDeath(int attemptsSoFar) {
     // in a row on the same attribute.
     constexpr int maxAttempts = 2;
     return attemptsSoFar < maxAttempts;
+}
+
+namespace {
+
+// Whether 'prefix' is 'path' or an ancestor of it.
+bool isPrefixOf(const AttrPath & prefix, const AttrPath & path) {
+    return prefix.size() <= path.size() &&
+           std::equal(prefix.begin(), prefix.end(), path.begin());
+}
+
+} // namespace
+
+bool attrPathSelected(const AttrPath & path,
+                      const std::optional<std::vector<AttrPath>> & only,
+                      const std::vector<AttrPath> & exclude) {
+    for (const auto & excluded : exclude) {
+        if (isPrefixOf(excluded, path)) {
+            return false;
+        }
+    }
+    if (!only) {
+        return true;
+    }
+    for (const auto & wanted : *only) {
+        if (isPrefixOf(path, wanted) || isPrefixOf(wanted, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AttrPath parseAttrPath(std::string_view text) {
+    auto invalid = [&](const std::string & problem) {
+        return std::runtime_error("invalid attribute path " +
+                                  std::string(text) + ": " + problem);
+    };
+    AttrPath path;
+    std::size_t i = 0;
+    while (true) {
+        std::string component;
+        if (i < text.size() && text[i] == '"') {
+            i++;
+            bool closed = false;
+            while (i < text.size()) {
+                char c = text[i++];
+                if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                if (c != '\\') {
+                    component.push_back(c);
+                    continue;
+                }
+                if (i >= text.size()) {
+                    throw invalid("it ends inside an escape");
+                }
+                switch (text[i++]) {
+                case '"': component.push_back('"'); break;
+                case '\\': component.push_back('\\'); break;
+                case 'n': component.push_back('\n'); break;
+                case 'r': component.push_back('\r'); break;
+                case 't': component.push_back('\t'); break;
+                default: throw invalid("it has an unknown escape");
+                }
+            }
+            if (!closed) {
+                throw invalid("a quote is not closed");
+            }
+        } else {
+            while (i < text.size() && text[i] != '.') {
+                if (text[i] == '"') {
+                    throw invalid("a quote is inside a name");
+                }
+                component.push_back(text[i++]);
+            }
+            if (component.empty()) {
+                throw invalid("it has an empty component");
+            }
+        }
+        path.push_back(std::move(component));
+        if (i == text.size()) {
+            return path;
+        }
+        if (text[i] != '.') {
+            throw invalid("a quoted component is followed by more than a dot");
+        }
+        i++;
+    }
 }
 
 std::string describeWorkerExit(int waitStatus) {

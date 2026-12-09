@@ -1,5 +1,7 @@
 #include "args.hh"
 
+#include "pure.hh"
+
 #include <charconv>
 #include <cstdlib>
 #include <stdexcept>
@@ -35,6 +37,14 @@ const char * const USAGE =
     "  --no-shallow                 Fetch a remote git flake's whole history, "
     "which\n"
     "                               a flake reading self.revCount needs\n"
+    "  --only-evaluate <attrpath>   Evaluate only this attribute path and what "
+    "is\n"
+    "                               nested below it; repeatable (default: "
+    "every\n"
+    "                               output)\n"
+    "  --do-not-evaluate <attrpath> Never evaluate this attribute path or "
+    "what is\n"
+    "                               nested below it; repeatable\n"
     "  --help, -h                   Show this help\n";
 
 // Parse a count that must be at least one. Zero is rejected rather than given
@@ -105,6 +115,13 @@ Args parseArgs(int argc, char ** argv) {
             args.impure = true;
         } else if (arg == "--no-shallow") {
             args.shallow = false;
+        } else if (arg == "--only-evaluate") {
+            if (!args.onlyEvaluate) {
+                args.onlyEvaluate.emplace();
+            }
+            args.onlyEvaluate->push_back(parseAttrPath(next(arg)));
+        } else if (arg == "--do-not-evaluate") {
+            args.doNotEvaluate.push_back(parseAttrPath(next(arg)));
         } else if (arg == "--help" || arg == "-h") {
             throw HelpRequested{USAGE};
         } else {

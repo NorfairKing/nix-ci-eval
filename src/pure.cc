@@ -552,6 +552,11 @@ unclaimedHeadroomMiB(std::size_t headroomMiB, std::size_t workerMemoryMiB,
     return claimed >= headroomMiB ? 0 : headroomMiB - claimed;
 }
 
+bool shouldShedWorker(std::size_t poolSize,
+                      std::optional<std::size_t> headroomMiB) {
+    return poolSize > 1 && headroomMiB && *headroomMiB < kShedReserveMiB;
+}
+
 bool shouldRemeasureMemory(std::chrono::steady_clock::duration sinceMeasured) {
     return sinceMeasured >= std::chrono::milliseconds(250);
 }

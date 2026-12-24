@@ -446,6 +446,66 @@ int runCoordinator(const Args & args) {
         workers.push_back(forkWorker(args, liveFdsExcept(nullptr)));
     };
 
+    // When memory was last looked at for running short.
+    auto shortageCheckedAt = std::chrono::steady_clock::now();
+
+    // Stop the largest worker if memory is running short, handing its
+    // attribute to another, and keep the pool from growing back.
+    //
+    // The largest, because freeing the most memory at once is what keeps the
+    // processes under the same limit from stalling, at the cost of the
+    // progress it made on its attribute.
+    //
+    // The ceiling comes down with the pool because whatever filled the
+    // memory, a neighbour or this pool's own workers, is usually still
+    // there. Growing back would be judged on a measurement taken right after
+    // the shed, which shows the room this worker leaves as free.
+    auto shedIfMemoryShort = [&]() {
+        auto now = std::chrono::steady_clock::now();
+        if (workers.size() <= 1 ||
+            !shouldRemeasureMemory(now - shortageCheckedAt)) {
+            return;
+        }
+        shortageCheckedAt = now;
+        if (!shouldShedWorker(workers.size(), readMemoryHeadroomMiB())) {
+            return;
+        }
+        auto largest = workers.end();
+        std::size_t largestMiB = 0;
+        for (auto it = workers.begin(); it != workers.end(); ++it) {
+            if (it->pid <= 0) {
+                continue;
+            }
+            std::size_t resident = residentMiBOf(it->pid);
+            if (largest == workers.end() || resident > largestMiB) {
+                largest = it;
+                largestMiB = resident;
+            }
+        }
+        if (largest == workers.end()) {
+            return;
+        }
+        largestWorkerMiB = std::max(largestWorkerMiB, largestMiB);
+        if (largest->currentJob) {
+            // Not a death: the attribute did nothing to deserve one, so it
+            // keeps the retries it has.
+            todo.push_front(std::move(*largest->currentJob));
+            largest->currentJob.reset();
+            if (active > 0) {
+                active--;
+            }
+        }
+        kill(largest->pid, SIGKILL);
+        // Erasing reaps it, so its memory is free before the pool next
+        // measures.
+        workers.erase(largest);
+        maxWorkers = workers.size();
+        fprintf(stderr,
+                "nix-ci-eval: memory is running short, so stopped an "
+                "evaluation worker of %zu MiB, leaving at most %zu\n",
+                largestMiB, maxWorkers);
+    };
+
     // (attr, drvPath) of every kept output, for optional dependency discovery.
     // Edges are worked out as the run goes, in the coordinator time that is
     // otherwise spent waiting on workers, so each one is reported as soon as
@@ -725,6 +785,7 @@ int runCoordinator(const Args & args) {
             fatalMessage = "interrupted";
             break;
         }
+        shedIfMemoryShort();
         growPool();
         dispatch();
         stepEdges(kEdgeQueriesPerPass);

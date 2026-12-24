@@ -291,6 +291,32 @@ std::size_t unclaimedHeadroomMiB(std::size_t headroomMiB,
 // each time, while what frees memory happens on a far slower scale.
 bool shouldRemeasureMemory(std::chrono::steady_clock::duration sinceMeasured);
 
+// How little memory may be left before the tightest limit before the pool
+// gives some back (see shouldShedWorker).
+//
+// It has to cover what workers allocate before memory is next measured, and
+// leave page cache for the code of every process under the same limit.
+// Once that cache is evicted, every process under the limit stalls reading
+// its own code back from disk. That includes whatever runs this tool and is
+// expected to keep answering while it does.
+inline constexpr std::size_t kShedReserveMiB = 2048;
+
+// Whether to stop one of the pool's workers because the memory left, from
+// readMemoryHeadroomMiB, has fallen below kShedReserveMiB.
+//
+// Holding back growth is not enough on its own. A worker grows long after it
+// is forked, and a neighbour under the same limit, such as another
+// evaluation sizing its own pool from the same free memory, grows without
+// asking. Both can grow their pools on seeing the same free memory, and then
+// neither is in a position to finish. The kernel does not kill anything
+// until it has evicted all the page cache it can, and by then every process
+// under the limit is stalled.
+//
+// The last worker is kept, because without it the run cannot make progress
+// at all. Unknown headroom stops nothing, as it holds nothing back.
+bool shouldShedWorker(std::size_t poolSize,
+                      std::optional<std::size_t> headroomMiB);
+
 // Shorten a message that is about to be put on a line, so that a flake cannot
 // make one arbitrarily large. A message longer than 'maxBytes' is cut and
 // marked, rather than dropped, so the reason a job failed survives.

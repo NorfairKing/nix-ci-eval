@@ -526,6 +526,20 @@ int main() {
                    shouldRemeasureMemory(249ms), false);
         expectBool("memory measured a while ago is measured again",
                    shouldRemeasureMemory(250ms), true);
+
+        // On NixCI staging, two evaluations shared one 30 GiB cgroup, and
+        // each grew its pool on seeing the same free memory. Once their
+        // workers filled it, the kernel evicted the page cache of every
+        // process in it, and the CI worker running them stopped answering
+        // for minutes.
+        expectBool("a pool whose memory is running out stops a worker",
+                   shouldShedWorker(2, kShedReserveMiB - 1), true);
+        expectBool("a pool with memory to spare keeps its workers",
+                   shouldShedWorker(2, kShedReserveMiB), false);
+        expectBool("the last worker is kept however short memory is",
+                   shouldShedWorker(1, 0), false);
+        expectBool("unknown headroom stops no worker",
+                   shouldShedWorker(2, std::nullopt), false);
         expectBool("a pool with memory for another worker grows",
                    shouldSpawnWorker([&] {
                        auto sizing = busyBacklog();
